@@ -55,6 +55,18 @@ function chat(text) {
   return { model: "m", messages: [{ role: "user", content: text }] };
 }
 
+function spawnProxy(listenPort, upPort, suffix = "", env = {}) {
+  return spawn("node", ["llm-proxy.js"], {
+    env: {
+      ...process.env,
+      ENDPOINTS: `${listenPort}:127.0.0.1:${upPort}${suffix}`,
+      TZ: "UTC",
+      ...env,
+    },
+    stdio: "inherit",
+  });
+}
+
 test("ENDPOINTS routes each listen port to its host:port and injects date", async () => {
   const upA = await startUpstream("A");
   const upB = await startUpstream("B");
@@ -103,15 +115,7 @@ test("API_KEY overrides the Authorization header sent upstream", async () => {
   const up = await startUpstream("k");
   const listenPort = await freePort();
 
-  const proxy = spawn("node", ["llm-proxy.js"], {
-    env: {
-      ...process.env,
-      ENDPOINTS: `${listenPort}:127.0.0.1:${up.port}`,
-      API_KEY: "secret-key",
-      TZ: "UTC",
-    },
-    stdio: "inherit",
-  });
+  const proxy = spawnProxy(listenPort, up.port, "", { API_KEY: "secret-key" });
 
   try {
     await waitReady(listenPort);
@@ -132,9 +136,101 @@ test("API_KEY overrides the Authorization header sent upstream", async () => {
   }
 });
 
+test("day mode appends a date to every user message and replays byte-identically", async () => {
+  const up = await startUpstream("d");
+  const listenPort = await freePort();
+
+  const proxy = spawnProxy(listenPort, up.port, ":day");
+
+  try {
+    await waitReady(listenPort);
+    up.received.length = 0;
+
+    const turn1 = { model: "m", messages: [
+      { role: "user", content: "one" },
+      { role: "assistant", content: "mid" },
+      { role: "user", content: "two" },
+    ] };
+    await post(listenPort, turn1);
+
+    // Turn 2: the client resends its RAW history; the proxy must reproduce
+    // turn 1's stamped messages byte-identically (cache-prefix safe).
+    await post(listenPort, { model: "m", messages: [
+      ...turn1.messages,
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "three" },
+    ] });
+
+    assert.equal(up.received.length, 2);
+    const m1 = JSON.parse(up.received[0].body).messages;
+    const m2 = JSON.parse(up.received[1].body).messages;
+
+    assert.match(m1[0].content, /^one\n\nCurrent date: /);
+    assert.match(m1[2].content, /^two\n\nCurrent date: /);
+    assert.equal(m1[1].content, "mid"); // assistant messages untouched
+    assert.match(m2[4].content, /^three\n\nCurrent date: /);
+    assert.deepEqual(m2.slice(0, 3), m1); // replayed without divergence
+
+    // No time component: the stamp is stable all day.
+    assert.doesNotMatch(m1[0].content, /\d{1,2}:\d{2}/);
+  } finally {
+    proxy.kill();
+    await once(proxy, "exit");
+    await new Promise((r) => up.server.close(r));
+  }
+});
+
+test("day mode appends the date as a text block for array content", async () => {
+  const up = await startUpstream("c");
+  const listenPort = await freePort();
+
+  const proxy = spawnProxy(listenPort, up.port, ":day");
+
+  try {
+    await waitReady(listenPort);
+    up.received.length = 0;
+
+    await post(listenPort, { model: "m", messages: [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ] });
+
+    assert.equal(up.received.length, 1);
+    const content = JSON.parse(up.received[0].body).messages[0].content;
+    assert.deepEqual(content[0], { type: "text", text: "hello" }); // appended, not prepended
+    assert.match(content.at(-1).text, /^Current date: /);
+  } finally {
+    proxy.kill();
+    await once(proxy, "exit");
+    await new Promise((r) => up.server.close(r));
+  }
+});
+
+test("off mode forwards the chat body byte-for-byte", async () => {
+  const up = await startUpstream("o");
+  const listenPort = await freePort();
+
+  const proxy = spawnProxy(listenPort, up.port, ":off");
+
+  try {
+    await waitReady(listenPort);
+    up.received.length = 0;
+
+    const payload = chat("hi");
+    await post(listenPort, payload);
+
+    assert.equal(up.received.length, 1);
+    assert.equal(up.received[0].body, JSON.stringify(payload));
+  } finally {
+    proxy.kill();
+    await once(proxy, "exit");
+    await new Promise((r) => up.server.close(r));
+  }
+});
+
 for (const [name, value] of [
   ["unset", ""],
   ["missing the port", "28080:localhost"],
+  ["an unknown mode", "28080:localhost:8080:weekly"],
 ]) {
   test(`exits with usage message when ENDPOINTS is ${name}`, async () => {
     const proxy = spawn("node", ["llm-proxy.js"], {
