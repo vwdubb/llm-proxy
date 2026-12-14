@@ -9,7 +9,9 @@ services:
       - 28001:28001
       - 28002:28002
     environment:
-      # listen:host:port per endpoint. Mix hosts freely (MLX + DGX at once).
+      # listen:host:port[:mode] per endpoint. Mix hosts freely (MLX + DGX at once).
+      # Append :day to entries whose backend has an exact-prefix prompt cache
+      # (e.g. Basalt) — see "Keeping prompt caches warm" in the README.
       ENDPOINTS: "28080:host.docker.internal:8080,28001:spark:8001,28002:spark:8002"
       TZ: America/Toronto
       API_KEY: your-upstream-key   # optional, applied to every endpoint
